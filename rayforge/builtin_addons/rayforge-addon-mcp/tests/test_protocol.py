@@ -231,3 +231,44 @@ async def test_unadvertised_list_methods_return_empty_lists():
         )
         assert response is not None
         assert response["result"] == {key: []}
+
+
+def test_registry_register_and_unregister_addon():
+    async def noop(args):
+        return {"ok": True}
+
+    builtin = Tool(
+        name="builtin_tool",
+        description="Built-in",
+        input_schema={"type": "object", "properties": {}},
+        handler=noop,
+    )
+    extra = Tool(
+        name="addon_tool",
+        description="From addon",
+        input_schema={"type": "object", "properties": {}},
+        handler=noop,
+        read_only=True,
+    )
+    registry = ToolRegistry([builtin])
+    registry.register(extra, addon_name="my_addon")
+    assert registry.get("addon_tool") is extra
+
+    registry.unregister_addon("my_addon")
+    assert registry.get("addon_tool") is None
+    assert registry.get("builtin_tool") is builtin
+
+
+def test_registry_rejects_overwriting_builtin_tool():
+    async def noop(args):
+        return {"ok": True}
+
+    builtin = Tool(
+        name="echo",
+        description="Built-in",
+        input_schema={"type": "object", "properties": {}},
+        handler=noop,
+    )
+    registry = ToolRegistry([builtin])
+    with pytest.raises(ValueError, match="already registered"):
+        registry.register(builtin, addon_name="other_addon")

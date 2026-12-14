@@ -12,8 +12,10 @@ the bind address or port changes.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import gi
@@ -25,7 +27,7 @@ from gi.repository import GLib, Gtk
 from rayforge import __version__
 from rayforge.core.addon_mgr.activation import ActivationContext
 
-from .protocol import McpProtocol, ToolRegistry
+from .protocol import McpProtocol, Tool, ToolRegistry
 from .server import McpHttpServer
 from .settings import load_settings
 from .tools import ToolContext
@@ -36,6 +38,86 @@ MAIN_THREAD_TIMEOUT = 60.0
 
 _window: Any | None = None
 _server: McpHttpServer | None = None
+_active_registry: ToolRegistry | None = None
+
+
+def _wrap_handler(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Normalize sync or async extension handlers into an async ToolHandler."""
+    if inspect.iscoroutinefunction(handler):
+        return handler
+
+    async def _async_wrapper(args: dict[str, Any]) -> Any:
+        result = handler(args)
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    return _async_wrapper
+
+
+class McpToolExtensionRegistry:
+    """Service-registry facade letting other addons contribute safe MCP tools.
+
+    Addons must honor Rayforge's MCP safety policy: contributed tools may
+    inspect, verify, or render documents/G-code, and must never move or fire
+    a connected machine.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[Tool, str]] = {}
+
+    def register_tool(
+        self,
+        *,
+        name: str,
+        description: str,
+        handler: Callable[[dict[str, Any]], Any],
+        addon_name: str,
+        input_schema: dict[str, Any] | None = None,
+        title: str = "",
+        read_only: bool = True,
+        destructive: bool = False,
+        idempotent: bool = True,
+    ) -> None:
+        tool = Tool(
+            name=name,
+            title=title or name,
+            description=description,
+            input_schema=input_schema
+            or {"type": "object", "properties": {}},
+            handler=_wrap_handler(handler),
+            read_only=read_only,
+            destructive=destructive,
+            idempotent=idempotent,
+        )
+        self._entries[name] = (tool, addon_name)
+        if _active_registry is not None:
+            _active_registry.register(tool, addon_name=addon_name)
+
+    def unregister_addon(self, addon_name: str) -> None:
+        to_remove = [
+            name
+            for name, (_tool, owner) in self._entries.items()
+            if owner == addon_name
+        ]
+        for name in to_remove:
+            self._entries.pop(name, None)
+        if _active_registry is not None:
+            _active_registry.unregister_addon(addon_name)
+
+    def apply_to(self, registry: ToolRegistry) -> None:
+        for tool, addon_name in self._entries.values():
+            try:
+                registry.register(tool, addon_name=addon_name)
+            except ValueError as err:
+                logger.warning(
+                    "Skipping conflicting MCP tool from '%s': %s",
+                    addon_name,
+                    err,
+                )
+
+
+tool_extension_registry = McpToolExtensionRegistry()
 
 
 def set_window(window: Any) -> None:
@@ -106,14 +188,16 @@ def _find_window() -> Any | None:
 
 def _start() -> str | None:
     """Build and start the server from the current settings."""
-    global _server
+    global _server, _active_registry
     window = _find_window()
     if window is None:
         return "The Rayforge window is not available"
 
     tool_context = ToolContext(window, _run_on_main)
+    registry = ToolRegistry(tool_context.tools())
+    tool_extension_registry.apply_to(registry)
     protocol = McpProtocol(
-        ToolRegistry(tool_context.tools()),
+        registry,
         server_version=__version__ or "unknown",
     )
     settings = load_settings()
@@ -127,6 +211,7 @@ def _start() -> str | None:
     except (OSError, RuntimeError) as error:
         return str(error)
     _server = server
+    _active_registry = registry
     logger.info(
         "MCP server listening on http://%s:%s/mcp",
         server.host,
@@ -136,7 +221,8 @@ def _start() -> str | None:
 
 
 def _stop() -> None:
-    global _server
+    global _server, _active_registry
     if _server is not None:
         _server.stop()
         _server = None
+    _active_registry = None

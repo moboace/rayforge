@@ -110,6 +110,7 @@ class ToolRegistry:
 
     def __init__(self, tools: list[Tool]):
         self._tools = {tool.name: tool for tool in tools}
+        self._owners: dict[str, str] = {}
 
     def get(self, name: str) -> Tool | None:
         """Return the tool with the given name, or None."""
@@ -118,6 +119,28 @@ class ToolRegistry:
     def all(self) -> list[Tool]:
         """Return all tools in registration order."""
         return list(self._tools.values())
+
+    def register(self, tool: Tool, addon_name: str | None = None) -> None:
+        """Register an additional tool, optionally tagged with *addon_name*."""
+        existing = self._tools.get(tool.name)
+        if existing is not None:
+            owner = self._owners.get(tool.name)
+            if addon_name is None or owner != addon_name:
+                raise ValueError(
+                    f"MCP tool '{tool.name}' is already registered"
+                )
+        self._tools[tool.name] = tool
+        if addon_name is not None:
+            self._owners[tool.name] = addon_name
+
+    def unregister_addon(self, addon_name: str) -> None:
+        """Remove all tools previously registered by *addon_name*."""
+        to_remove = [
+            name for name, owner in self._owners.items() if owner == addon_name
+        ]
+        for name in to_remove:
+            self._tools.pop(name, None)
+            self._owners.pop(name, None)
 
 
 def _matches_type(value: Any, expected: str) -> bool:

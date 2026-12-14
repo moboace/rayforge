@@ -550,6 +550,22 @@ class ToolContext:
                 idempotent=True,
             ),
             Tool(
+                name="open_project",
+                title="Open a project",
+                description=(
+                    "Load a .ryp project file into the running Rayforge "
+                    "window, replacing the current document."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                handler=self.open_project,
+                destructive=True,
+                idempotent=True,
+            ),
+            Tool(
                 name="save_project",
                 title="Save the project",
                 description=(
@@ -562,6 +578,24 @@ class ToolContext:
                     "required": ["path"],
                 },
                 handler=self.save_project,
+                destructive=False,
+                idempotent=True,
+            ),
+            Tool(
+                name="export_gcode",
+                title="Export G-code",
+                description=(
+                    "Assemble the current document through the active "
+                    "machine's encoder (including any machine addon driver) "
+                    "and write the resulting machine code to a file. Never "
+                    "connects to or moves the machine."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                handler=self.export_gcode,
                 destructive=False,
                 idempotent=True,
             ),
@@ -1135,6 +1169,22 @@ class ToolContext:
             "settled": settled,
         }
 
+    async def open_project(self, args: dict[str, Any]) -> Any:
+        path = Path(args["path"]).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"File not found: {path}")
+        loaded = await self._on_main(
+            self.editor.file.load_project_from_path, path
+        )
+        if not loaded:
+            raise ValueError(f"Could not load project from {path}")
+        try:
+            await self.editor.wait_until_settled(SETTLE_TIMEOUT)
+        except TimeoutError:
+            logger.warning("The document did not settle after open_project")
+        snapshot = await self._on_main(self._snapshot)
+        return {"path": str(path), "document": snapshot}
+
     async def save_project(self, args: dict[str, Any]) -> Any:
         path = Path(args["path"]).expanduser().resolve()
         if path.suffix != ".ryp":
@@ -1145,6 +1195,66 @@ class ToolContext:
         if not saved:
             raise ValueError(f"Could not save the project to {path}")
         return {"path": str(path)}
+
+    async def export_gcode(self, args: dict[str, Any]) -> Any:
+        path = Path(args["path"]).expanduser().resolve()
+        if not path.suffix:
+            path = path.with_suffix(".gcode")
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            await self.editor.wait_until_settled(SETTLE_TIMEOUT)
+        except TimeoutError:
+            logger.warning("The document did not settle before export_gcode")
+
+        loop = asyncio.get_running_loop()
+        result_future: asyncio.Future[dict[str, Any]] = loop.create_future()
+
+        def _trigger_export() -> None:
+            artifact_store = self.editor.pipeline.artifact_store
+            machine = getattr(self.editor.context, "machine", None)
+            machine_name = getattr(machine, "name", "") if machine else ""
+
+            def _when_done(handle: Any, error: Exception | None) -> None:
+                if result_future.done():
+                    return
+                if error is not None:
+                    loop.call_soon_threadsafe(
+                        result_future.set_exception, error
+                    )
+                    return
+                try:
+                    with artifact_store.checkout_handle(handle) as artifact:
+                        if artifact is None or artifact.machine_code is None:
+                            raise ValueError(
+                                "Pipeline returned no machine code."
+                            )
+                        gcode_text = artifact.machine_code
+                        time_est = getattr(artifact, "time_estimate", None)
+                    path.write_text(gcode_text, encoding="utf-8")
+                    payload = {
+                        "path": str(path),
+                        "bytes": len(gcode_text.encode("utf-8")),
+                        "lines": gcode_text.count("\n"),
+                        "estimated_seconds": (
+                            round(float(time_est), 2)
+                            if time_est is not None
+                            else None
+                        ),
+                        "machine": machine_name,
+                    }
+                    loop.call_soon_threadsafe(
+                        result_future.set_result, payload
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    loop.call_soon_threadsafe(
+                        result_future.set_exception, exc
+                    )
+
+            self.editor.pipeline.generate_job_artifact(when_done=_when_done)
+
+        await self._on_main(_trigger_export)
+        return await asyncio.wait_for(result_future, timeout=SETTLE_TIMEOUT)
 
     async def undo(self, args: dict[str, Any]) -> Any:
         return await self._on_main(self._history_step, "undo")

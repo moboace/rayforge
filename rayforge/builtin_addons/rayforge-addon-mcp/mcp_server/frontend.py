@@ -13,9 +13,24 @@ from __future__ import annotations
 
 from rayforge.core.hooks import hookimpl
 
-from .service import activate, deactivate, set_window
+from .service import (
+    activate,
+    deactivate,
+    set_window,
+    tool_extension_registry,
+)
 from .settings import ADDON_NAME
 from .settings_page import McpSettingsPage
+
+
+@hookimpl
+def register_services(service_registry) -> None:
+    """Expose the MCP tool extension registry for other addons."""
+    service_registry.register(
+        "mcp_tool_registry",
+        tool_extension_registry,
+        addon_name=ADDON_NAME,
+    )
 
 
 @hookimpl
